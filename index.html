@@ -165,6 +165,7 @@ tr.storniert-row td{color:var(--color-text-tertiary) !important;opacity:0.5;text
 
 <!-- PANEL: EXPORT -->
 <div id="panel-export" class="panel">
+  <div id="export-alert-area"></div>
   <div class="grid2">
     <div>
       <div class="card" style="margin-bottom:16px">
@@ -236,7 +237,11 @@ const MY_SUPABASE_KEY = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYm
 
 const supabaseClient = supabase.createClient(MY_SUPABASE_URL, MY_SUPABASE_KEY);
 
-let leerungen = JSON.parse(localStorage.getItem('din_leerungen') || '[]');
+let leerungen = JSON.parse(localStorage.getItem('din_leerungen') || '[]').map(l => ({
+  ...l,
+  synced: Boolean(l.synced),
+  statusSynced: l.statusSynced !== undefined ? Boolean(l.statusSynced) : Boolean(l.synced)
+}));
 let behaelterStammdaten = JSON.parse(localStorage.getItem('din_behaelter_stamm') || '[]');
 let bluetoothCharacteristic;
 
@@ -260,7 +265,7 @@ function formatGPSInfo(l) {
     const acc = l.gps_accuracy != null ? ` (±${Math.round(l.gps_accuracy)}m)` : '';
     return `${Number(l.gps_lat).toFixed(5)}, ${Number(l.gps_lng).toFixed(5)}${acc}`;
   }
-  return 'Kein GPS';
+  return l.gps_error ? `Kein GPS (${l.gps_error})` : 'Kein GPS';
 }
 
 function holeGPSPosition() {
@@ -414,7 +419,7 @@ function verarbeiteScan(event) {
   }
 }
 
-// 2. LEERUNG IN TABLE "leerungen" SPEICHERN
+// 2. LEERUNG IN TABLE "leerungen" SPEICHERN (inkl. GPS-Fehler & Stammdaten-Snapshot)
 async function speichereInSupabase(neueLeerung) {
   try {
     const { data, error } = await supabaseClient
@@ -430,7 +435,12 @@ async function speichereInSupabase(neueLeerung) {
           anzahl: neueLeerung.status === 'Storniert' ? 0 : 1,
           gps_lat: neueLeerung.gps_lat ?? null,
           gps_lng: neueLeerung.gps_lng ?? null,
-          gps_accuracy: neueLeerung.gps_accuracy ?? null
+          gps_accuracy: neueLeerung.gps_accuracy ?? null,
+          gps_error: neueLeerung.gps_error ?? null,
+          anlage_name: neueLeerung.anlageName ?? null,
+          meisterei: neueLeerung.meisterei ?? null,
+          los: neueLeerung.los ?? null,
+          behaelter_typ: neueLeerung.behaelterTyp ?? null
         }
       ])
       .select();
@@ -444,6 +454,27 @@ async function speichereInSupabase(neueLeerung) {
   } catch (error) {
     console.error("Supabase-Fehler beim Speichern:", error.message);
     return { success: false };
+  }
+}
+
+async function synchronisiereStatusInSupabase(eintrag) {
+  if (!eintrag.synced) return false;
+  try {
+    const { error } = await supabaseClient
+      .from('leerungen')
+      .update({
+        status: eintrag.status,
+        anzahl: eintrag.status === 'Storniert' ? 0 : 1
+      })
+      .eq('id', eintrag.id);
+
+    if (error) throw error;
+    eintrag.statusSynced = true;
+    return true;
+  } catch (e) {
+    console.error("Status-Sync fehlgeschlagen:", e.message);
+    eintrag.statusSynced = false;
+    return false;
   }
 }
 
@@ -477,27 +508,41 @@ function normalisiereCloudLeerung(row) {
     datum: row.datum || '',
     uhrzeit: (row.uhrzeit || '').substring(0, 5),
     behaelterId: String(row.behaelter_id || '').trim(),
+    anlageName: row.anlage_name ?? null,
+    meisterei: row.meisterei ?? null,
+    los: row.los ?? null,
+    behaelterTyp: row.behaelter_typ ?? null,
     bemerkung: row.bemerkung || '',
     ereignis: row.ereignis || 'Reguläre Leerung',
     status: row.status || 'Erfasst',
     gps_lat: row.gps_lat ?? null,
     gps_lng: row.gps_lng ?? null,
     gps_accuracy: row.gps_accuracy ?? null,
-    gps_error: (row.gps_lat == null || row.gps_lng == null) ? 'Kein GPS' : null,
-    synced: true
+    gps_error: row.gps_error ?? ((row.gps_lat == null || row.gps_lng == null) ? 'Kein GPS' : null),
+    synced: true,
+    statusSynced: true
   };
 }
 
 async function synchronisiereMitSupabase() {
-  const unsynced = leerungen.filter(l => l.synced === false && l.status !== 'Storniert');
-  for (const localEntry of unsynced) {
+  // 1. Alle noch nicht hochgeladenen Einträge (inkl. Stornierungen) senden
+  const unsyncedInserts = leerungen.filter(l => !l.synced);
+  for (const localEntry of unsyncedInserts) {
     const res = await speichereInSupabase(localEntry);
     if (res.success) {
       localEntry.id = String(res.cloudId);
       localEntry.synced = true;
+      localEntry.statusSynced = true;
     }
   }
 
+  // 2. Ausstehende Statusänderungen (z. B. Stornos) für bereits gesyncte Einträge senden
+  const unsyncedStatus = leerungen.filter(l => l.synced && l.statusSynced === false);
+  for (const entry of unsyncedStatus) {
+    await synchronisiereStatusInSupabase(entry);
+  }
+
+  // 3. Aktuellen Cloud-Stand laden und mit noch offenen lokalen Einträgen zusammenführen
   try {
     const cloudRows = await holeAlleLeerungenAusSupabase();
     const cloudMap = new Map();
@@ -544,12 +589,19 @@ async function erfassen() {
   letzterScanId = bid.toUpperCase();
   letzterScanZeit = jetztMs;
 
+  const stammMapAktuell = baueStammLookup(behaelterStammdaten);
+  const stammTreffer = stammMapAktuell[bid.toUpperCase()] || null;
+
   const jetzt = new Date();
   const localEntry = {
     id: typeof crypto !== 'undefined' && crypto.randomUUID ? crypto.randomUUID() : String(Date.now()),
     datum: `${jetzt.getFullYear()}-${pad(jetzt.getMonth() + 1)}-${pad(jetzt.getDate())}`,
     uhrzeit: jetzt.toTimeString().split(' ')[0].substring(0, 5),
     behaelterId: bid,
+    anlageName: stammTreffer ? stammTreffer.name : null,
+    meisterei: stammTreffer ? stammTreffer.meisterei : null,
+    los: stammTreffer ? stammTreffer.los : null,
+    behaelterTyp: stammTreffer ? stammTreffer.typ : null,
     bemerkung: bemerkung,
     ereignis: ereignis,
     status: 'Erfasst',
@@ -557,7 +609,8 @@ async function erfassen() {
     gps_lng: null,
     gps_accuracy: null,
     gps_error: 'GPS wird ermittelt',
-    synced: false
+    synced: false,
+    statusSynced: false
   };
 
   leerungen.unshift(localEntry);
@@ -568,7 +621,12 @@ async function erfassen() {
   updateMetrics();
   renderLetzt();
   resetForm();
-  showAlert('alert-area', 'Scan lokal gesichert – GPS-Position wird ermittelt...', 'warn');
+
+  if (!stammTreffer) {
+    showAlert('alert-area', `Hinweis: Transponder-ID "${bid}" ist nicht in den Stammdaten enthalten – Scan wurde trotzdem lokal gesichert.`, 'warn');
+  } else {
+    showAlert('alert-area', 'Scan lokal gesichert – GPS-Position wird ermittelt...', 'warn');
+  }
 
   const gps = await holeGPSPosition();
   localEntry.gps_lat = gps.gps_lat;
@@ -587,6 +645,7 @@ async function erfassen() {
   if (res.success) {
     localEntry.id = String(res.cloudId);
     localEntry.synced = true;
+    localEntry.statusSynced = true;
     save();
     renderBehaelterTabelle();
     renderLetzt();
@@ -606,6 +665,7 @@ async function storniereLeerung(id) {
   if (!confirm(`Eintrag für Behälter ${eintrag.behaelterId} wirklich revisionssicher stornieren?`)) return;
 
   eintrag.status = 'Storniert';
+  eintrag.statusSynced = false;
   save();
   renderBehaelterTabelle();
   buildFilter();
@@ -613,22 +673,10 @@ async function storniereLeerung(id) {
   updateMetrics();
   renderLetzt();
 
-  if (eintrag.synced) {
-    try {
-      const { error } = await supabaseClient
-        .from('leerungen')
-        .update({ status: 'Storniert', anzahl: 0 })
-        .eq('id', eintrag.id);
-
-      if (error) throw error;
-    } catch (e) {
-      console.error('Storno-Sync fehlgeschlagen:', e.message);
-      eintrag.synced = false;
-      save();
-      renderBehaelterTabelle();
-      renderLetzt();
-    }
-  }
+  await synchronisiereStatusInSupabase(eintrag);
+  save();
+  renderBehaelterTabelle();
+  renderLetzt();
 }
 
 function updateMetrics() {
@@ -656,6 +704,17 @@ function baueStammLookup(liste) {
   return map;
 }
 
+function resolveStammdaten(row, stammMap) {
+  const cleanId = String(row.behaelter_id ?? row.behaelterId ?? '').trim().toUpperCase();
+  const b = stammMap[cleanId] || {};
+  return {
+    name: row.anlage_name ?? row.anlageName ?? b.name ?? '–',
+    meisterei: row.meisterei ?? b.meisterei ?? '–',
+    los: row.los ?? b.los ?? '–',
+    typ: row.behaelter_typ ?? row.behaelterTyp ?? b.typ ?? '240 L'
+  };
+}
+
 function renderLetzt() {
   const el = document.getElementById('letzte-liste');
   if (!leerungen.length) {
@@ -666,13 +725,14 @@ function renderLetzt() {
 
   el.innerHTML = leerungen.slice(0, 8).map(l => {
     const isStorniert = l.status === 'Storniert';
-    const b = stammMap[String(l.behaelterId || '').trim().toUpperCase()] || {};
-    const gpsLabel = (l.gps_lat != null && l.gps_lng != null) ? 'GPS OK' : 'Kein GPS';
+    const stamm = resolveStammdaten(l, stammMap);
+    const hasGps = l.gps_lat != null && l.gps_lng != null;
+    const isSynced = Boolean(l.synced) && (l.statusSynced !== false);
     return `<div style="display:flex;justify-content:space-between;gap:6px;padding:6px 0;border-bottom:0.5px solid var(--color-border-tertiary); ${isStorniert ? 'opacity:0.4;text-decoration:line-through;' : ''}">
       <span style="color:var(--color-text-secondary)">${escapeHtml(l.datum)} ${escapeHtml(l.uhrzeit || '')}</span>
-      <span style="font-weight:500">${escapeHtml(l.behaelterId)} (${escapeHtml(b.name || '–')})</span>
-      <span class="tag ${l.gps_lat != null && l.gps_lng != null ? 'tag-ok' : 'tag-warn'}">${gpsLabel}</span>
-      <span class="tag ${isStorniert ? 'tag-err' : (l.synced ? 'tag-ok' : 'tag-warn')}">${isStorniert ? 'Storniert' : (l.synced ? 'Cloud' : 'Lokal')}</span>
+      <span style="font-weight:500">${escapeHtml(l.behaelterId)} (${escapeHtml(stamm.name)})</span>
+      <span class="tag ${hasGps ? 'tag-ok' : 'tag-warn'}">${hasGps ? 'GPS OK' : 'Kein GPS'}</span>
+      <span class="tag ${isStorniert && isSynced ? 'tag-err' : (isSynced ? 'tag-ok' : 'tag-warn')}">${isStorniert ? (isSynced ? 'Storniert' : 'Storno offen') : (isSynced ? 'Cloud' : 'Lokal')}</span>
     </div>`;
   }).join('');
 }
@@ -695,7 +755,7 @@ function showAlert(id, msg, type) {
   const el = document.getElementById(id);
   const alertClass = type === 'success' ? 'alert-success' : (type === 'warn' ? 'alert-warn' : 'alert-err');
   el.innerHTML = `<div class="alert ${alertClass}">${escapeHtml(msg)}</div>`;
-  setTimeout(() => { el.innerHTML = ''; }, 3500);
+  setTimeout(() => { el.innerHTML = ''; }, 4500);
 }
 
 function ladeExportMonate() {
@@ -720,7 +780,10 @@ function buildFilter() {
   monate.forEach(m => { const o = document.createElement('option'); o.value = m; o.textContent = m; sel.appendChild(o); });
   if (cur) sel.value = cur;
 
-  const meistereien = [...new Set(behaelterStammdaten.map(b => b.meisterei))].filter(Boolean).sort();
+  const meistereien = [...new Set([
+    ...behaelterStammdaten.map(b => b.meisterei),
+    ...leerungen.map(l => l.meisterei)
+  ])].filter(Boolean).sort();
   const sel2 = document.getElementById('f-meisterei');
   const cur2 = sel2.value;
   sel2.innerHTML = '<option value="">Alle Meistereien</option>';
@@ -736,15 +799,15 @@ function renderBehaelterTabelle() {
   const stammMap = baueStammLookup(behaelterStammdaten);
 
   let data = leerungen.filter(l => {
-    const b = stammMap[String(l.behaelterId || '').trim().toUpperCase()] || {};
+    const stamm = resolveStammdaten(l, stammMap);
     if (mo && !l.datum.startsWith(mo)) return false;
-    if (mei && b.meisterei !== mei) return false;
+    if (mei && stamm.meisterei !== mei) return false;
     if (q && !(
       (l.behaelterId || '').toLowerCase().includes(q) ||
       (l.datum || '').includes(q) ||
-      (b.name || '').toLowerCase().includes(q) ||
-      (b.meisterei || '').toLowerCase().includes(q) ||
-      (b.los || '').toLowerCase().includes(q) ||
+      (stamm.name || '').toLowerCase().includes(q) ||
+      (stamm.meisterei || '').toLowerCase().includes(q) ||
+      (stamm.los || '').toLowerCase().includes(q) ||
       (l.bemerkung || '').toLowerCase().includes(q)
     )) return false;
     return true;
@@ -758,20 +821,21 @@ function renderBehaelterTabelle() {
   }
 
   tb.innerHTML = data.map(l => {
-    const b = stammMap[String(l.behaelterId || '').trim().toUpperCase()] || {};
+    const stamm = resolveStammdaten(l, stammMap);
     const isStorniert = l.status === 'Storniert';
     const hasGps = l.gps_lat != null && l.gps_lng != null;
+    const isSynced = Boolean(l.synced) && (l.statusSynced !== false);
 
     return `<tr class="${isStorniert ? 'storniert-row' : ''}">
       <td>${escapeHtml(l.datum)} <span style="color:var(--color-text-secondary);font-size:11px">${escapeHtml(l.uhrzeit || '')}</span></td>
       <td style="font-weight:500">${escapeHtml(l.behaelterId)}</td>
-      <td>${escapeHtml(b.name || '–')}</td>
-      <td>${escapeHtml(b.meisterei || '–')}</td>
-      <td>${escapeHtml(b.los || '–')}</td>
-      <td>${escapeHtml(b.typ || '240 L')}</td>
+      <td>${escapeHtml(stamm.name)}</td>
+      <td>${escapeHtml(stamm.meisterei)}</td>
+      <td>${escapeHtml(stamm.los)}</td>
+      <td>${escapeHtml(stamm.typ)}</td>
       <td><span class="tag ${hasGps ? 'tag-ok' : 'tag-warn'}">${escapeHtml(formatGPSInfo(l))}</span></td>
       <td><span class="tag ${l.ereignis === 'Reguläre Leerung' ? 'tag-ok' : 'tag-warn'}">${escapeHtml(l.ereignis)}</span></td>
-      <td><span class="tag ${isStorniert ? 'tag-err' : (l.synced ? 'tag-ok' : 'tag-warn')}">${isStorniert ? 'Storniert' : (l.synced ? 'Erfasst' : 'Wartet...')}</span></td>
+      <td><span class="tag ${isStorniert && isSynced ? 'tag-err' : (isSynced ? 'tag-ok' : 'tag-warn')}">${isStorniert ? (isSynced ? 'Storniert' : 'Storno offen') : (isSynced ? 'Erfasst' : 'Wartet...')}</span></td>
       <td>
         <button class="btn btn-sm" onclick="storniereLeerung('${escapeHtml(l.id)}')" ${isStorniert ? 'disabled' : ''}>
           <i class="ti ti-backspace"></i> Stornieren
@@ -836,22 +900,13 @@ function formatDatumDE(isoDate) {
   return isoDate;
 }
 
-function entferneDoppelteScans(daten, stammMap) {
+function dedupliziereNachId(daten) {
   const gesehen = new Set();
-  return daten.filter(l => {
-    const cleanId = String(l.behaelter_id || '').trim().toUpperCase();
-    const b = stammMap[cleanId] || {};
-    const behaelterSchluessel = String(b.id || cleanId).trim().toUpperCase();
-    const datum = String(l.datum || '').trim();
-    const uhrzeit = String(l.uhrzeit || '').trim().substring(0, 5);
-    const anlage = String(b.name || '').trim().toLowerCase();
-    const meisterei = String(b.meisterei || '').trim().toLowerCase();
-
-    const schluessel = `${datum}|${uhrzeit}|${anlage}|${meisterei}|${behaelterSchluessel}`;
-    if (gesehen.has(schluessel)) {
-      return false;
-    }
-    gesehen.add(schluessel);
+  return (daten || []).filter(l => {
+    const key = String(l.id ?? '').trim();
+    if (!key) return true;
+    if (gesehen.has(key)) return false;
+    gesehen.add(key);
     return true;
   });
 }
@@ -868,12 +923,11 @@ function sortiereNachDatum(daten) {
 function gruppiereNachAnlageUndTag(gefilterteDaten, stammMap) {
   const gruppen = {};
   gefilterteDaten.forEach(l => {
-    const cleanId = String(l.behaelter_id || '').trim().toUpperCase();
-    const b = stammMap[cleanId] || {};
+    const stamm = resolveStammdaten(l, stammMap);
     const datum = l.datum || 'Unbekannt';
-    const anlage = b.name || 'Unbekannte Anlage';
-    const meisterei = b.meisterei || '–';
-    const los = b.los || '–';
+    const anlage = stamm.name || 'Unbekannte Anlage';
+    const meisterei = stamm.meisterei || '–';
+    const los = stamm.los || '–';
     const key = `${datum}|${anlage}|${meisterei}|${los}`;
 
     if (!gruppen[key]) {
@@ -895,6 +949,24 @@ function gruppiereNachAnlageUndTag(gefilterteDaten, stammMap) {
   });
 }
 
+async function pruefeExportBereitschaft() {
+  await synchronisiereMitSupabase();
+  const offen = leerungen.filter(l => !l.synced || l.statusSynced === false);
+  if (offen.length === 0) {
+    document.getElementById('export-alert-area').innerHTML = '';
+    return { unvollstaendig: false, offenCount: 0 };
+  }
+
+  const warnText = `Achtung: ${offen.length} Erfassung(en) oder Statusänderungen sind noch nicht mit Supabase synchronisiert. Der Export ist unvollständig.`;
+  showAlert('export-alert-area', warnText, 'warn');
+
+  const fortsetzen = confirm(
+    `${warnText}\n\n` +
+    `Möchten Sie den Export trotzdem als UNVOLLSTÄNDIGEN Nachweis ausgeben?`
+  );
+  return { fortsetzen, unvollstaendig: true, offenCount: offen.length };
+}
+
 async function ladeExportDaten() {
   const mo = document.getElementById('exp-monat').value;
   const ag = document.getElementById('exp-ag').value;
@@ -904,16 +976,15 @@ async function ladeExportDaten() {
   const cloudLeerungen = alleCloudLeerungen.filter(l => l.status !== 'Storniert');
 
   let gefilterteDaten = cloudLeerungen.filter(l => {
-    const cleanId = String(l.behaelter_id || '').trim().toUpperCase();
-    const b = stammMap[cleanId] || {};
+    const stamm = resolveStammdaten(l, stammMap);
     const datum = l.datum || '';
 
     if (mo && !datum.startsWith(mo)) return false;
-    if (ag && (b.meisterei || '').toLowerCase().trim() !== ag.toLowerCase().trim()) return false;
+    if (ag && (stamm.meisterei || '').toLowerCase().trim() !== ag.toLowerCase().trim()) return false;
     return true;
   });
 
-  gefilterteDaten = entferneDoppelteScans(gefilterteDaten, stammMap);
+  gefilterteDaten = dedupliziereNachId(gefilterteDaten);
   gefilterteDaten = sortiereNachDatum(gefilterteDaten);
 
   return { stammMap, gefilterteDaten, mo, ag };
@@ -921,6 +992,9 @@ async function ladeExportDaten() {
 
 // 1. CSV EXPORT MIT ZUSAMMENFASSUNG PRO ANLAGE & TAG + EINZELNACHWEIS
 async function exportCSV() {
+  const check = await pruefeExportBereitschaft();
+  if (check.unvollstaendig && !check.fortsetzen) return;
+
   const an = document.getElementById('exp-an').value || '–';
   const vn = document.getElementById('exp-vn').value || '–';
 
@@ -946,26 +1020,27 @@ async function exportCSV() {
     const detailHeader = [
       'Datum', 'Uhrzeit', 'Transponder-ID', 'Standort/Bezeichnung', 'Meisterei',
       'Los', 'Behältertyp', 'Ereignis/Besonderheit', 'Bemerkung',
-      'GPS-Lat', 'GPS-Lng', 'GPS-Genauigkeit (m)',
-      'Auftraggeber', 'Auftragnehmer', 'Vertragsnummer', 'Anbieter'
+      'GPS-Lat', 'GPS-Lng', 'GPS-Genauigkeit (m)', 'GPS-Fehler',
+      'Nachweisstatus', 'Auftraggeber', 'Auftragnehmer', 'Vertragsnummer', 'Anbieter'
     ];
     const detailRows = gefilterteDaten.map(l => {
-      const cleanId = String(l.behaelter_id || '').trim().toUpperCase();
-      const b = stammMap[cleanId] || {};
+      const stamm = resolveStammdaten(l, stammMap);
       return [
         csvCell(formatDatumDE(l.datum)),
         csvCell(l.uhrzeit || ''),
         csvCell(l.behaelter_id || ''),
-        csvCell(b.name || '–'),
-        csvCell(b.meisterei || '–'),
-        csvCell(b.los || '–'),
-        csvCell(b.typ || '240 L'),
+        csvCell(stamm.name),
+        csvCell(stamm.meisterei),
+        csvCell(stamm.los),
+        csvCell(stamm.typ),
         csvCell(l.ereignis || 'Reguläre Leerung'),
         csvCell(l.bemerkung || ''),
         csvCell(l.gps_lat ?? ''),
         csvCell(l.gps_lng ?? ''),
         csvCell(l.gps_accuracy != null ? Math.round(l.gps_accuracy) : ''),
-        csvCell(ag || b.meisterei || '–'),
+        csvCell(l.gps_error || ''),
+        csvCell(check.unvollstaendig ? 'UNVOLLSTÄNDIG (offene Sync-Einträge)' : 'Vollständig'),
+        csvCell(ag || stamm.meisterei),
         csvCell(an),
         csvCell(vn),
         csvCell('Savova GmbH')
@@ -987,7 +1062,7 @@ async function exportCSV() {
     const a = document.createElement('a');
     const dateiTeil = [mo || 'gesamt', (ag || 'alle').replace(/\s+/g, '_')].join('_');
     a.href = url;
-    a.download = `entleerungsnachweis_${dateiTeil}.csv`;
+    a.download = `entleerungsnachweis_${dateiTeil}${check.unvollstaendig ? '_UNVOLLSTAENDIG' : ''}.csv`;
     document.body.appendChild(a);
     a.click();
     document.body.removeChild(a);
@@ -1000,6 +1075,9 @@ async function exportCSV() {
 
 // 2. PDF-BERICHT
 async function exportPDF() {
+  const check = await pruefeExportBereitschaft();
+  if (check.unvollstaendig && !check.fortsetzen) return;
+
   const an = document.getElementById('exp-an').value || '–';
   const vn = document.getElementById('exp-vn').value || '–';
 
@@ -1036,12 +1114,21 @@ async function exportPDF() {
     doc.text(`Auftraggeber: ${ag || 'Alle Meistereien'}`, 14, 29);
     doc.text(`Auftragnehmer: ${an}   |   Vertragsnummer: ${vn}`, 14, 34);
 
+    let tableStartY = 43;
+    if (check.unvollstaendig) {
+      doc.setFont('helvetica', 'bold');
+      doc.setTextColor(163, 45, 45);
+      doc.text(`HINWEIS: UNVOLLSTÄNDIGER NACHWEIS (${check.offenCount} offene Sync-Einträge nicht in Cloud enthalten)`, 14, 40);
+      doc.setTextColor(0, 0, 0);
+      tableStartY = 46;
+    }
+
     doc.setFont('helvetica', 'bold');
     doc.setFontSize(11);
-    doc.text('Zusammenfassung pro Anlage und Tag', 14, 43);
+    doc.text('Zusammenfassung pro Anlage und Tag', 14, tableStartY);
 
     doc.autoTable({
-      startY: 46,
+      startY: tableStartY + 3,
       head: [['Datum', 'Anlage / Standort', 'Meisterei', 'Los', 'Anzahl']],
       body: zusammenfassung.map(g => [
         g.datumDE, g.anlage, g.meisterei, g.los, String(g.anzahl)
@@ -1066,13 +1153,13 @@ async function exportPDF() {
       startY: nextY + 3,
       head: [['Datum', 'Uhrzeit', 'Transponder-ID', 'Standort', 'Meisterei', 'GPS', 'Ereignis', 'Bemerkung']],
       body: gefilterteDaten.map(l => {
-        const b = stammMap[String(l.behaelter_id || '').trim().toUpperCase()] || {};
+        const stamm = resolveStammdaten(l, stammMap);
         return [
           formatDatumDE(l.datum),
           l.uhrzeit || '',
           l.behaelter_id || '',
-          b.name || '–',
-          b.meisterei || '–',
+          stamm.name,
+          stamm.meisterei,
           formatGPSInfo(l),
           l.ereignis || '',
           l.bemerkung || ''
@@ -1104,7 +1191,7 @@ async function exportPDF() {
     }
 
     const dateiTeil = [mo || 'gesamt', (ag || 'alle').replace(/\s+/g, '_')].join('_');
-    doc.save(`entleerungsnachweis_${dateiTeil}.pdf`);
+    doc.save(`entleerungsnachweis_${dateiTeil}${check.unvollstaendig ? '_UNVOLLSTAENDIG' : ''}.pdf`);
   } catch (err) {
     console.error("PDF-Export Fehler:", err);
     alert('Fehler beim PDF-Export: ' + (err.message || err));
