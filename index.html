@@ -186,10 +186,7 @@ tr.storniert-row td{color:var(--color-text-tertiary) !important;opacity:0.5;text
             <option value="AM Idstein">AM Idstein</option>
             <option value="AM Rodgau">AM Rodgau</option>
             <option value="AM Darmstadt">AM Darmstadt</option>
-            <option value="AM Frankfurt">AM Frankfurt</option>
-            <option value="AM Wiesbaden">AM Wiesbaden</option>
-            <option value="AM Offenbach">AM Offenbach</option>
-            <option value="AM Hofheim">AM Hofheim</option>
+            <option value="AM Savova">AM Savova</option>
           </select>
         </div>
         <div class="form-group">
@@ -361,6 +358,7 @@ async function ladeBehaelterAusSupabase() {
       })).filter(b => b.id);
       save();
       buildFilter();
+      aktualisiereExportMeistereien();
       ladeExportMonate();
       updateMetrics();
       renderBehaelterTabelle();
@@ -563,6 +561,7 @@ async function synchronisiereMitSupabase() {
     save();
     renderBehaelterTabelle();
     buildFilter();
+    aktualisiereExportMeistereien();
     ladeExportMonate();
     updateMetrics();
     renderLetzt();
@@ -772,6 +771,28 @@ function ladeExportMonate() {
   if (cur) sel.value = cur;
 }
 
+function aktualisiereExportMeistereien() {
+  const sel = document.getElementById('exp-ag');
+  if (!sel) return;
+  const cur = sel.value;
+  const bestehende = new Set([...sel.options].map(o => o.value).filter(Boolean));
+  const gefundene = new Set([
+    ...behaelterStammdaten.map(b => b.meisterei),
+    ...leerungen.map(l => l.meisterei)
+  ].filter(m => m && m !== '–'));
+
+  gefundene.forEach(m => {
+    if (!bestehende.has(m)) {
+      const opt = document.createElement('option');
+      opt.value = m;
+      opt.textContent = m;
+      sel.appendChild(opt);
+    }
+  });
+
+  if (cur) sel.value = cur;
+}
+
 function buildFilter() {
   const monate = [...new Set(leerungen.map(l => (l.datum || '').slice(0, 7)).filter(Boolean))].sort().reverse();
   const sel = document.getElementById('f-monat');
@@ -789,6 +810,8 @@ function buildFilter() {
   sel2.innerHTML = '<option value="">Alle Meistereien</option>';
   meistereien.forEach(m => { const o = document.createElement('option'); o.value = m; o.textContent = m; sel2.appendChild(o); });
   if (cur2) sel2.value = cur2;
+
+  aktualisiereExportMeistereien();
 }
 
 function renderBehaelterTabelle() {
